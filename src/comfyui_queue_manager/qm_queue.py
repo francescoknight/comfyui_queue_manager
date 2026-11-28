@@ -441,6 +441,15 @@ class QM_Queue:
                 if timeout is not None and self.paused:  # if timed out and we are still paused
                     return None  # give up
 
+            # scene-gp 28/11/2026, auto bundle: text encoder jobs in front of a run of videos with the
+            # same model (see QM_Order.prepare_bundle). A pre-fetched head is dropped when jobs were
+            # inserted: it is still pending in the database, so nothing is lost.
+            try:
+                if self.order.prepare_bundle():
+                    self.native_queue.queue = []
+            except Exception as exc:  # the bundle is only an optimisation: never block the queue
+                qm_log.warning("Auto bundle skipped: %s", exc)
+
             # if no pending item in the native queue then we get the one from the database
             if len(self.native_queue.queue) == 0:
                 # if we are on the first iteration and there's no item running then check if there is anything that need to be restored

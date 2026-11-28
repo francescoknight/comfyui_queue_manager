@@ -392,6 +392,10 @@ class QM_Server:
             "splash_screen": "0.0.0",  # last seen splash screen version
             "show_gallery_ui": True,
             "submit_order": "FIFO",  # FIFO or LIFO: where a newly queued job lands
+            # scene-gp 28/11/2026: text encoders first when >= min consecutive jobs share the video model
+            "auto_bundle": True,
+            "auto_bundle_min": 3,
+            "auto_bundle_max": 8,
         }
 
         # Get options
@@ -458,6 +462,12 @@ class QM_Server:
             elif option == "submit_order":
                 if value not in ["FIFO", "LIFO"]:
                     return web.json_response({"error": "Invalid submit_order value"}, status=400)
+            elif option == "auto_bundle":
+                if not isinstance(value, bool):
+                    return web.json_response({"error": "Invalid auto_bundle value"}, status=400)
+            elif option in ("auto_bundle_min", "auto_bundle_max"):
+                if not isinstance(value, int) or isinstance(value, bool) or value < 1 or value > 50:
+                    return web.json_response({"error": "Invalid " + option + " value"}, status=400)
             elif (
                 option == "splash_screen"
             ):  # splash_screen we always set to current version (indication that user has seen the latest splash)

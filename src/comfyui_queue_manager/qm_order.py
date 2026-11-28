@@ -5,14 +5,22 @@ On top of upstream Queue Manager this adds:
   * FIFO / LIFO submit mode (a newly queued job goes to the back or to the front),
   * manual reordering of pending jobs (up / down / top / bottom),
   * automatic grouping of pending jobs by the models / LoRAs they load, so that
-    consecutive jobs reuse what is already in VRAM.
+    consecutive jobs reuse what is already in VRAM,
+  * "auto bundle" (scene-gp, 28/11/2026): when the next job's text encoder output is not
+    cached yet and at least `auto_bundle_min` consecutive pending jobs load the same video
+    model, text-encoder-only jobs for up to `auto_bundle_max` of them are inserted in front,
+    so the video model then loads once and stays in RAM for the whole run. It relies on the
+    ReviewCondCache node (custom_nodes/review_tools): order only affects speed, never results.
 
 Ordering is expressed purely through the `queue.number` column of the existing
 schema (lower number = executed earlier), so no migration is needed.
 """
 
+import copy
 import json
 import os
+import sys
+import uuid
 
 from server import PromptServer
 
@@ -56,6 +64,77 @@ EMPTY_VALUES = {"", "none", "null", "undefined", "no lora", "no_lora"}
 
 MAX_WALK_DEPTH = 4
 
+# ---- auto bundle (text encoder first) -------------------------------------------------------
+COND_CACHE_CLASS = "ReviewCondCache"  # custom_nodes/review_tools: disk cache of conditioning + latent
+TE_TAG = "__pacchetto-te"  # name suffix of text-encoder-only jobs (same as the scene-gp scripts)
+TE_WORKFLOW_ID = "qm:te-bundle"  # kept apart from the videos' duration estimates
+BUNDLE_DEFAULTS = {"auto_bundle": True, "auto_bundle_min": 3, "auto_bundle_max": 8}
+BUNDLE_SCAN = 200  # pending rows looked at when planning a bundle
+
+_cache_api = None
+
+
+def cond_cache_api():
+    """(cache_key, cache_dir) of review_tools, or None when the pack is not loaded."""
+    global _cache_api
+    if _cache_api is None:
+        for module in list(sys.modules.values()):
+            key = getattr(module, "cache_key", None)
+            folder = getattr(module, "_cache_dir", None)
+            if callable(key) and callable(folder) and hasattr(module, COND_CACHE_CLASS):
+                _cache_api = (key, folder)
+                break
+    return _cache_api
+
+
+def _item_graph(prompt_json):
+    try:
+        item = json.loads(prompt_json) if isinstance(prompt_json, str) else prompt_json
+        graph = item[2] if len(item) > 2 and isinstance(item[2], dict) else {}
+        return item, graph
+    except Exception:
+        return None, {}
+
+
+def cache_nodes(graph):
+    return sorted(k for k, n in graph.items() if isinstance(n, dict) and n.get("class_type") == COND_CACHE_CLASS)
+
+
+def is_te_only(item, graph, name=""):
+    """A text-encoder-only job: tagged by name, or every output is a PreviewAny fed by the cache node."""
+    if TE_TAG in (name or ""):
+        return True
+    if not cache_nodes(graph):
+        return False
+    outputs = item[4] if item is not None and len(item) > 4 and isinstance(item[4], list) else []
+    return bool(outputs) and all((graph.get(str(o)) or {}).get("class_type") == "PreviewAny" for o in outputs)
+
+
+def te_only_graph(graph):
+    """Subgraph upstream of every ReviewCondCache node (ids unchanged: the cache key depends on them)
+    plus one PreviewAny per cache node, so only the text encoder runs and the cache gets written."""
+    roots = cache_nodes(graph)
+    keep, todo = set(), list(roots)
+    while todo:
+        n = todo.pop()
+        if n in keep or n not in graph:
+            continue
+        keep.add(n)
+        for v in (graph[n].get("inputs") or {}).values():
+            if isinstance(v, list) and len(v) == 2 and str(v[0]) in graph:
+                todo.append(str(v[0]))
+    out = {k: copy.deepcopy(graph[k]) for k in keep}
+    outputs = []
+    for i, root in enumerate(roots):
+        nid = "qm_te_%d" % i
+        out[nid] = {
+            "class_type": "PreviewAny",
+            "_meta": {"title": "pacchetto: solo text encoder"},
+            "inputs": {"source": [root, 1]},
+        }
+        outputs.append(nid)
+    return out, outputs
+
 
 def _walk(key, value, out, depth=0):
     """Collect (input name, string value) pairs out of a node's inputs.
@@ -98,6 +177,9 @@ class QM_Order:
     def __init__(self, queue):
         self.queue = queue  # QM_Queue
         self.options = queue.queue_manager.options
+        # videos that already got a text encoder job in this session: if the cache was not
+        # written after all (error, cache turned off), they run inline instead of looping
+        self.bundled = set()
 
     # =====================================================================
     # Submit order (FIFO / LIFO)
@@ -217,7 +299,7 @@ class QM_Order:
         """
         with self.queue.native_queue.mutex:
             items = []
-            cursor = get_conn().execute("SELECT id, prompt FROM queue WHERE status = 0 ORDER BY number, id")
+            cursor = get_conn().execute("SELECT id, prompt, name FROM queue WHERE status = 0 ORDER BY number, id")
             for index, row in enumerate(cursor):
                 heavy, support, loras = self.signature(row[1])
                 items.append(
@@ -227,6 +309,8 @@ class QM_Order:
                         "heavy": heavy,
                         "sub": (support, loras),
                         "full": (heavy, support, loras),
+                        # text-encoder-only jobs always stay in front of the videos they prepare
+                        "te": 0 if TE_TAG in (row[2] or "") else 1,
                     }
                 )
 
@@ -240,7 +324,12 @@ class QM_Order:
 
             ordered = sorted(
                 items,
-                key=lambda it: (first_heavy[it["heavy"]], first_sub[(it["heavy"], it["sub"])], it["index"]),
+                key=lambda it: (
+                    it["te"],
+                    first_heavy[it["heavy"]],
+                    first_sub[(it["heavy"], it["sub"])],
+                    it["index"],
+                ),
             )
 
             def switches(sequence):
@@ -295,3 +384,121 @@ class QM_Order:
             self._notify({"reordered": result["reordered"], "optimized": True})
 
             return result
+
+    # =====================================================================
+    # Auto bundle: text encoders first (called with the native queue mutex held)
+    # =====================================================================
+
+    def bundle_options(self):
+        get = self.options.get
+        enabled = bool(get("auto_bundle", BUNDLE_DEFAULTS["auto_bundle"]))
+        try:
+            low = max(1, int(get("auto_bundle_min", BUNDLE_DEFAULTS["auto_bundle_min"])))
+            high = max(low, int(get("auto_bundle_max", BUNDLE_DEFAULTS["auto_bundle_max"])))
+        except (TypeError, ValueError):
+            low, high = BUNDLE_DEFAULTS["auto_bundle_min"], BUNDLE_DEFAULTS["auto_bundle_max"]
+        return enabled, low, high
+
+    def prepare_bundle(self):
+        """Insert text-encoder-only jobs in front of the queue head when it pays off.
+
+        Fires only when the head is a video whose text encoder output is not cached (nor
+        already prepared by a pending text-encoder job) and at least `auto_bundle_min`
+        consecutive pending jobs with the head's video model are in the same situation.
+        Existing jobs are never moved. Returns the number of jobs inserted.
+        """
+        enabled, low, high = self.bundle_options()
+        if not enabled or os.environ.get("REVIEW_COND_CACHE", "1") == "0":
+            return 0
+        api = cond_cache_api()
+        if api is None:
+            return 0
+        cache_key, cache_dir = api
+
+        rows = read_query(
+            "SELECT number, prompt, name FROM queue WHERE status = 0 ORDER BY number, id LIMIT ?", (BUNDLE_SCAN,)
+        )
+        if len(rows) < low:
+            return 0
+
+        try:
+            folder = cache_dir()
+        except Exception:
+            return 0
+
+        def keys_of(graph):
+            out = []
+            for nid in cache_nodes(graph):
+                try:
+                    out.append(cache_key(graph, nid))
+                except Exception:
+                    out.append("")
+            return out
+
+        def cached(keys):
+            return all(k and os.path.isfile(os.path.join(folder, k + ".pt")) for k in keys)
+
+        head_item, head_graph = _item_graph(rows[0][1])
+        if head_item is None or is_te_only(head_item, head_graph, rows[0][2]) or head_item[1] in self.bundled:
+            return 0
+        head_keys = keys_of(head_graph)
+        if not head_keys or cached(head_keys):
+            return 0
+
+        # keys already being prepared by pending text-encoder jobs (ours or a script's)
+        planned = set()
+        for row in rows:
+            if TE_TAG in (row[2] or ""):
+                _item, graph = _item_graph(row[1])
+                planned.update(k for k in keys_of(graph) if k)
+        if all(k in planned for k in head_keys):
+            return 0
+
+        model = self.signature(rows[0][1])[0]
+        batch = []
+        for row in rows:
+            item, graph = _item_graph(row[1])
+            if item is None:
+                break
+            if is_te_only(item, graph, row[2]):
+                continue
+            if self.signature(row[1])[0] != model:
+                break
+            keys = keys_of(graph)
+            if not keys:
+                break
+            if cached(keys) or all(k in planned for k in keys) or item[1] in self.bundled:
+                continue
+            batch.append((item, graph, row[2]))
+            if len(batch) >= high:
+                break
+
+        if len(batch) < low:
+            return 0
+
+        head_number = rows[0][0]
+        step = 1.0 / (len(batch) + 1)
+        values = []
+        for i, (item, graph, name) in enumerate(batch):
+            te_graph, outputs = te_only_graph(graph)
+            extra = copy.deepcopy(item[3]) if len(item) > 3 and isinstance(item[3], dict) else {}
+            extra.pop("extra_pnginfo", None)  # the GUI workflow is not needed to run a text encoder
+            te_name = ((name or "job") + TE_TAG)[:500]
+            extra["queue_manager"] = {"name": te_name, "workflow_id": TE_WORKFLOW_ID, "te_bundle_for": item[1]}
+            number = head_number - 1 + step * (i + 1)
+            prompt_id = str(uuid.uuid4())
+            te_item = [number, prompt_id, te_graph, extra, outputs]
+            if len(item) > 5:
+                te_item.append(item[5])
+            values.append((prompt_id, number, te_name, TE_WORKFLOW_ID, json.dumps(te_item)))
+
+        self.bundled.update(item[1] for item, _graph, _name in batch)
+        write_many("INSERT INTO queue (prompt_id, number, name, workflow_id, prompt) VALUES (?, ?, ?, ?, ?)", values)
+        qm_log.info(
+            "Auto bundle: %d text encoder job(s) queued before %d video(s) (%s)",
+            len(values),
+            len(values),
+            ", ".join(_short(m) for m in model) or "(no model)",
+        )
+        self._notify({"bundled": len(values)})
+        return len(values)

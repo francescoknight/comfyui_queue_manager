@@ -60,6 +60,26 @@ Only files that are listed in that job's own `outputs` metadata **and** resolve 
 ComfyUI's output directory can ever be touched: a path escaping the output folder is
 refused and logged. The job's entry in ComfyUI's history is removed as well.
 
+### Auto bundle: text encoders first
+On by default (options `auto_bundle`, `auto_bundle_min` = 3, `auto_bundle_max` = 8). Needs the
+`ReviewCondCache` node of `custom_nodes/review_tools`, which caches the text encoder output
+(conditioning + latent) on disk; without it the feature does nothing.
+
+When the worker is about to take the next job and that job's text encoder output is not cached
+yet, the queue looks at the run of consecutive pending jobs that load the same video model. If
+at least `auto_bundle_min` of them still need their text encoder, text-encoder-only jobs for up
+to `auto_bundle_max` of them (named `<job>__pacchetto-te`) are inserted in front. The text
+encoders run back to back, then the videos find their conditioning in the cache and the video
+model loads once and stays in RAM for the whole run (on the 32 GB PC: model load + first step
+~190 s -> ~54 s, a 10 s 0.5 MP video ~12 min -> ~8 min).
+
+Existing jobs are never moved. Videos already prepared by a pending text-encoder job (for
+example one posted by a script) are skipped, so nothing is duplicated, and a video whose cache
+is still missing after its text-encoder job ran (error, cache turned off) runs inline instead of
+looping. "Group by model / LoRA" keeps text-encoder jobs in front. Order only affects speed: a
+video that ends up before its text-encoder job encodes inline and fills the cache, and the
+text-encoder job then finishes in a second.
+
 ## New API endpoints
 
 | Endpoint | Body | Does |
@@ -98,6 +118,7 @@ in `get_current_queue`, and the new routes.
 python tests/test_qm_order.py
 python tests/test_qm_files.py
 python tests/test_qm_queue_order.py
+python tests/test_qm_bundle.py
 ```
 
 They stub ComfyUI's `server`, `execution` and `folder_paths` modules and use a throwaway
